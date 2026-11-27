@@ -110,6 +110,9 @@ class Settings:
         self.quality = Q_720
         self.download_folder_paths = self.setup_default_download_folder()
         self.max_simultaneous_downloads = 2
+        # Long ranges are resolved and downloaded this many episodes at a time, so
+        # links resolved early don't go stale before their download starts.
+        self.download_batch_size = 30
         self.font_family = "Berlin Sans FB Demi"
         self.allow_notifications = True
         self.start_maximized = True
@@ -260,6 +263,10 @@ class Settings:
         self, max_simultaneous_downloads: int
     ) -> None:
         self.max_simultaneous_downloads = max_simultaneous_downloads
+        self.save_settings()
+
+    def update_download_batch_size(self, download_batch_size: int) -> None:
+        self.download_batch_size = download_batch_size
         self.save_settings()
 
     def update_allow_notifications(self, allow_notifications: bool) -> None:

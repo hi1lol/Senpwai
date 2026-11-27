@@ -90,6 +90,9 @@ class QueueItem:
         self.resolve_step = ""
         self.resolve_current = 0
         self.resolve_total = 0
+        # Long ranges run as consecutive resolve+download batches (see _run_job).
+        self.batch_current = 0
+        self.batch_total = 0
         self.episodes: list[EpisodeProgress] = []
         self.error_message: str | None = None
         self.error_detail: dict | None = None
@@ -114,6 +117,8 @@ class QueueItem:
             "resolve_step": self.resolve_step,
             "resolve_current": self.resolve_current,
             "resolve_total": self.resolve_total,
+            "batch_current": self.batch_current,
+            "batch_total": self.batch_total,
             "episodes": [ep.to_dict() for ep in self.episodes],
             "error_message": self.error_message,
             "error_detail": self.error_detail,
@@ -180,6 +185,8 @@ class DownloadQueueManager:
             item.resolve_step = ""
             item.resolve_current = 0
             item.resolve_total = 0
+            item.batch_current = 0
+            item.batch_total = 0
             item._cancel_event.clear()
         self._notify_subscribers(item.job_id)
         threading.Thread(target=self._run_job, args=(item,), daemon=True).start()
@@ -238,6 +245,14 @@ class DownloadQueueManager:
                 return False
             del self._jobs[job_id]
         return True
+
+    def clear_done(self) -> list[str]:
+        """Remove every finished ("done") job; return the removed job ids."""
+        with self._jobs_lock:
+            done = [jid for jid, item in self._jobs.items() if item.status == "done"]
+            for jid in done:
+                del self._jobs[jid]
+        return done
 
     def get_all(self) -> list[dict]:
         with self._jobs_lock:
@@ -304,19 +319,79 @@ class DownloadQueueManager:
             if item._cancel_event.is_set():
                 return
 
-            self._update_status(item, "resolving")
+            # Work out which episodes are actually missing, then resolve and download
+            # them in batches. Resolving a long range (e.g. 1000+ episodes) upfront
+            # takes so long that links fetched early are stale by the time their
+            # download comes up, so each batch is resolved just before it downloads.
+            anime_details.set_lacked_episodes(item.start_episode, item.end_episode)
+            pending = list(anime_details.lacked_episodes)
+            if item.only_episodes is not None:
+                only = set(item.only_episodes)
+                pending = [ep for ep in pending if ep in only]
+            if not pending:
+                raise SenpError(
+                    "No episodes to download — you may already have them all",
+                    stage="resolving",
+                )
 
-            if item.site == PAHE:
-                ddls = self._resolve_pahe(item, anime_details)
-                download_sizes = None
-                is_hls = False
-            else:
-                ddls, download_sizes, is_hls = self._resolve_gogo(item, anime_details)
+            batch_size = max(1, int(SETTINGS.download_batch_size or 1))
+            batches = [
+                pending[i : i + batch_size] for i in range(0, len(pending), batch_size)
+            ]
+            with item._lock:
+                item.batch_total = len(batches)
+                item.batch_current = 0
+
+            attempted = 0
+            failures: list[tuple[str, str]] = []
+            for batch_num, batch in enumerate(batches, 1):
+                if item._cancel_event.is_set():
+                    return
+                with item._lock:
+                    item.batch_current = batch_num
+                    item.resolve_step = self._step_label(item, "Resolving episodes")
+                    item.resolve_current = 0
+                    item.resolve_total = 0
+                self._update_status(item, "resolving")
+
+                # Rows for this batch go here: after earlier batches, and before any
+                # rows this batch's resolve marks as skipped.
+                rows_at = len(item.episodes)
+                wanted = set(batch)
+                if item.site == PAHE:
+                    ddls = self._resolve_pahe(
+                        item, anime_details, batch[0], batch[-1], wanted
+                    )
+                    download_sizes = None
+                    is_hls = False
+                else:
+                    ddls, download_sizes, is_hls = self._resolve_gogo(
+                        item, anime_details, batch[0], batch[-1], wanted
+                    )
+
+                if item._cancel_event.is_set():
+                    return
+                if not ddls:
+                    continue
+
+                attempted += len(ddls)
+                self._update_status(item, "downloading")
+                failures += self._do_downloads(
+                    item, anime_details, ddls, download_sizes, is_hls, rows_at
+                )
 
             if item._cancel_event.is_set():
                 return
 
-            if not ddls:
+            if failures:
+                raise SenpError(
+                    f"Failed to download {len(failures)} of {attempted} "
+                    f"episode(s): {', '.join(title for title, _ in failures)}",
+                    stage="downloading",
+                    hint=_reason_lines(failures, limit=None),
+                )
+
+            if not attempted:
                 skipped = [ep for ep in item.episodes if ep.status == "skipped"]
                 if skipped:
                     raise SenpError(
@@ -336,12 +411,10 @@ class DownloadQueueManager:
                         ),
                     )
                 raise SenpError(
-                    "No episodes to download — you may already have them all",
+                    f"The site returned no episodes in the requested range "
+                    f"({pending[0]}-{pending[-1]})",
                     stage="resolving",
                 )
-
-            self._update_status(item, "downloading")
-            self._do_downloads(item, anime_details, ddls, download_sizes, is_hls)
 
             if not item._cancel_event.is_set():
                 with item._lock:
@@ -370,24 +443,56 @@ class DownloadQueueManager:
                     item.finished_at = time.time()
             self._notify_subscribers(item.job_id)
 
-    def _resolve_pahe(self, item: QueueItem, anime_details: AnimeDetails) -> list[str]:
+    @staticmethod
+    def _step_label(item: QueueItem, step: str) -> str:
+        if item.batch_total > 1:
+            return f"Batch {item.batch_current}/{item.batch_total} · {step}"
+        return step
+
+    def _set_step(self, item: QueueItem, step: str, total: int) -> None:
+        with item._lock:
+            item.resolve_step = self._step_label(item, step)
+            item.resolve_current = 0
+            item.resolve_total = total
+        self._notify_subscribers(item.job_id)
+
+    @staticmethod
+    def _range_args(
+        item: QueueItem, start: int | None, end: int | None, wanted: set[int] | None
+    ) -> tuple[int, int, set[int] | None]:
+        """Fill in a resolve's episode range from the item when not given."""
+        if wanted is None and item.only_episodes is not None:
+            wanted = set(item.only_episodes)
+        return (
+            item.start_episode if start is None else start,
+            item.end_episode if end is None else end,
+            wanted,
+        )
+
+    def _resolve_pahe(
+        self,
+        item: QueueItem,
+        anime_details: AnimeDetails,
+        start: int | None = None,
+        end: int | None = None,
+        wanted: set[int] | None = None,
+    ) -> list[str]:
+        """Resolve episodes start..end (default: the item's range) to pahe.win links.
+
+        ``wanted`` (default: item.only_episodes) narrows the range further.
+        """
         from typing import cast
 
         anime_id = cast(str, item.anime_id)
+        start, end, wanted = self._range_args(item, start, end, wanted)
 
         # Step 1 — episode page links
-        ep_pages_info = pahe.get_episode_pages_info(
-            item.page_link, item.start_episode, item.end_episode
-        )
-        with item._lock:
-            item.resolve_step = "Getting episode page links"
-            item.resolve_current = 0
-            item.resolve_total = ep_pages_info.total
-        self._notify_subscribers(item.job_id)
+        ep_pages_info = pahe.get_episode_pages_info(item.page_link, start, end)
+        self._set_step(item, "Getting episode page links", ep_pages_info.total)
 
         ep_page_links = pahe.GetEpisodePageLinks().get_episode_page_links(
-            item.start_episode,
-            item.end_episode,
+            start,
+            end,
             ep_pages_info,
             item.page_link,
             anime_id,
@@ -395,11 +500,11 @@ class DownloadQueueManager:
         )
 
         # Filter episodes already on disk
-        anime_details.set_lacked_episodes(item.start_episode, item.end_episode)
-        if not anime_details.lacked_episodes:
+        anime_details.set_lacked_episodes(start, end)
+        if not anime_details.lacked_episodes or not ep_page_links:
             return []
         ep_page_links = anime_details.get_lacked_links(ep_page_links)
-        ep_page_links = self._apply_only_episodes(item, anime_details, ep_page_links)
+        ep_page_links = self._apply_wanted(anime_details, ep_page_links, wanted)
         if not ep_page_links:
             return []
 
@@ -407,11 +512,7 @@ class DownloadQueueManager:
             return []
 
         # Step 2 — pahewin download page links
-        with item._lock:
-            item.resolve_step = "Fetching download page links"
-            item.resolve_current = 0
-            item.resolve_total = len(ep_page_links)
-        self._notify_subscribers(item.job_id)
+        self._set_step(item, "Fetching download page links", len(ep_page_links))
 
         pahewin_getter = pahe.GetPahewinPageLinks()
         pahewin_links, info = pahewin_getter.get_pahewin_page_links_and_info(
@@ -441,13 +542,13 @@ class DownloadQueueManager:
         # early-resolved links go stale before their turn to download comes up.
         return pahewin_links
 
-    def _apply_only_episodes(
-        self, item: QueueItem, anime_details: AnimeDetails, links: list
+    @staticmethod
+    def _apply_wanted(
+        anime_details: AnimeDetails, links: list, wanted: set[int] | None
     ) -> list:
-        """Narrow a resolve to item.only_episodes, keeping lacked_episodes aligned."""
-        if item.only_episodes is None:
+        """Narrow a resolve to ``wanted`` episodes, keeping lacked_episodes aligned."""
+        if wanted is None:
             return links
-        wanted = set(item.only_episodes)
         keep = [
             i
             for i, ep in enumerate(anime_details.lacked_episodes)
@@ -491,19 +592,23 @@ class DownloadQueueManager:
         self._notify_subscribers(item.job_id)
 
     def _resolve_gogo(
-        self, item: QueueItem, anime_details: AnimeDetails
+        self,
+        item: QueueItem,
+        anime_details: AnimeDetails,
+        start: int | None = None,
+        end: int | None = None,
+        wanted: set[int] | None = None,
     ) -> tuple[list, list[int] | None, bool]:
+        start, end, wanted = self._range_args(item, start, end, wanted)
         anime_id = gogo.extract_anime_id(anime_details.anime_page_content)
-        dl_page_links = gogo.get_download_page_links(
-            item.start_episode, item.end_episode, anime_id
-        )
+        dl_page_links = gogo.get_download_page_links(start, end, anime_id)
 
         # Filter episodes already on disk
-        anime_details.set_lacked_episodes(item.start_episode, item.end_episode)
-        if not anime_details.lacked_episodes:
+        anime_details.set_lacked_episodes(start, end)
+        if not anime_details.lacked_episodes or not dl_page_links:
             return [], None, False
         dl_page_links = anime_details.get_lacked_links(dl_page_links)
-        dl_page_links = self._apply_only_episodes(item, anime_details, dl_page_links)
+        dl_page_links = self._apply_wanted(anime_details, dl_page_links, wanted)
         if not dl_page_links:
             return [], None, False
 
@@ -511,31 +616,19 @@ class DownloadQueueManager:
             return [], None, False
 
         if item.hls_mode:
-            with item._lock:
-                item.resolve_step = "Getting HLS links"
-                item.resolve_current = 0
-                item.resolve_total = len(dl_page_links)
-            self._notify_subscribers(item.job_id)
+            self._set_step(item, "Getting HLS links", len(dl_page_links))
 
             hls_links = gogo.GetHlsLinks().get_hls_links(
                 dl_page_links, lambda n: self._resolve_progress(item, n)
             )
 
-            with item._lock:
-                item.resolve_step = "Matching quality"
-                item.resolve_current = 0
-                item.resolve_total = len(hls_links)
-            self._notify_subscribers(item.job_id)
+            self._set_step(item, "Matching quality", len(hls_links))
 
             matched = gogo.GetHlsMatchedQualityLinks().get_hls_matched_quality_links(
                 hls_links, item.quality, lambda n: self._resolve_progress(item, n)
             )
 
-            with item._lock:
-                item.resolve_step = "Getting segment URLs"
-                item.resolve_current = 0
-                item.resolve_total = len(matched)
-            self._notify_subscribers(item.job_id)
+            self._set_step(item, "Getting segment URLs", len(matched))
 
             segs = gogo.GetHlsSegmentsUrls().get_hls_segments_urls(
                 matched, lambda n: self._resolve_progress(item, n)
@@ -543,11 +636,7 @@ class DownloadQueueManager:
             return segs, None, True
 
         else:
-            with item._lock:
-                item.resolve_step = "Getting direct download links"
-                item.resolve_current = 0
-                item.resolve_total = len(dl_page_links)
-            self._notify_subscribers(item.job_id)
+            self._set_step(item, "Getting direct download links", len(dl_page_links))
 
             ddls, sizes = gogo.GetDirectDownloadLinks().get_direct_download_links(
                 dl_page_links, item.quality, lambda n: self._resolve_progress(item, n)
@@ -561,25 +650,32 @@ class DownloadQueueManager:
         ddls_or_segs: list,
         download_sizes: list[int] | None,
         is_hls: bool,
-    ) -> None:
+        rows_at: int | None = None,
+    ) -> list[tuple[str, str]]:
+        """Download one resolved batch; return ``(title, reason)`` per failed episode.
+
+        The batch's rows are inserted into item.episodes at ``rows_at`` (default: the
+        end), next to the rows of earlier batches.
+        """
         anime_details.validate_anime_folder_path()
         referer = pahe.KWIK_REFERER if item.site == PAHE else None
         sem = threading.Semaphore(SETTINGS.max_simultaneous_downloads)
 
+        # ep_thread updates its row through this list (rows[idx]), never through an
+        # index into item.episodes, which also holds other batches' rows.
+        rows = [
+            EpisodeProgress(
+                episode_title=anime_details.episode_title(i, False),
+                episode_number=anime_details.lacked_episodes[i]
+                if i < len(anime_details.lacked_episodes)
+                else None,
+                total_bytes=download_sizes[i] if download_sizes else 0,
+            )
+            for i in range(len(ddls_or_segs))
+        ]
         with item._lock:
-            # Episodes skipped during resolve are already recorded; keep them, but
-            # after the downloadable ones so ep_thread's index still lines up.
-            already_skipped = [ep for ep in item.episodes if ep.status == "skipped"]
-            item.episodes = [
-                EpisodeProgress(
-                    episode_title=anime_details.episode_title(i, False),
-                    episode_number=anime_details.lacked_episodes[i]
-                    if i < len(anime_details.lacked_episodes)
-                    else None,
-                    total_bytes=download_sizes[i] if download_sizes else 0,
-                )
-                for i in range(len(ddls_or_segs))
-            ] + already_skipped
+            at = len(item.episodes) if rows_at is None else rows_at
+            item.episodes[at:at] = rows
         self._notify_subscribers(item.job_id)
 
         failures: list[tuple[int, str]] = []
@@ -611,8 +707,8 @@ class DownloadQueueManager:
 
                     phase = "downloading"
                     with item._lock:
-                        item.episodes[idx].total_bytes = size
-                        item.episodes[idx].status = "downloading"
+                        rows[idx].total_bytes = size
+                        rows[idx].status = "downloading"
                     self._notify_subscribers(item.job_id)
 
                     max_part_size = get_max_part_size(size, item.site, is_hls)
@@ -621,7 +717,7 @@ class DownloadQueueManager:
                         anime_details.episode_title(idx, False),
                         anime_details.anime_folder_path,
                         size,
-                        self._make_progress_callback(item, idx),
+                        self._make_progress_callback(item, rows[idx]),
                         is_hls_download=is_hls,
                         max_part_size=max_part_size,
                         referer=referer,
@@ -629,7 +725,7 @@ class DownloadQueueManager:
                     dl.start_download()
 
                     with item._lock:
-                        item.episodes[idx].status = "done"
+                        rows[idx].status = "done"
                     self._notify_subscribers(item.job_id)
                 except Exception as e:
                     # Don't let a single episode's failure crash its (daemon) thread
@@ -644,9 +740,9 @@ class DownloadQueueManager:
                         phase,
                     )
                     with item._lock:
-                        item.episodes[idx].status = "failed"
-                        item.episodes[idx].error = summary
-                        item.episodes[idx].error_detail = ErrorInfo.from_exception(
+                        rows[idx].status = "failed"
+                        rows[idx].error = summary
+                        rows[idx].error_detail = ErrorInfo.from_exception(
                             e, stage=phase
                         ).to_dict()
                     with failures_lock:
@@ -662,27 +758,18 @@ class DownloadQueueManager:
         for t in threads:
             t.join()
 
-        if failures and not item._cancel_event.is_set():
-            ordered = sorted(failures)
-            titles = ", ".join(
-                anime_details.episode_title(idx, True) for idx, _ in ordered
-            )
-            raise SenpError(
-                f"Failed to download {len(failures)} of {len(ddls_or_segs)} "
-                f"episode(s): {titles}",
-                stage="downloading",
-                hint=_reason_lines(
-                    [(anime_details.episode_title(idx, True), why) for idx, why in ordered],
-                    limit=None,
-                ),
-            )
+        return [
+            (anime_details.episode_title(idx, True), why) for idx, why in sorted(failures)
+        ]
 
-    def _make_progress_callback(self, item: QueueItem, ep_idx: int) -> Callable[[int], None]:
+    def _make_progress_callback(
+        self, item: QueueItem, row: EpisodeProgress
+    ) -> Callable[[int], None]:
         last_notify: list[float] = [0.0]
 
         def callback(n: int) -> None:
             with item._lock:
-                item.episodes[ep_idx].downloaded_bytes += n
+                row.downloaded_bytes += n
             now = time.monotonic()
             if now - last_notify[0] > 0.5:
                 last_notify[0] = now

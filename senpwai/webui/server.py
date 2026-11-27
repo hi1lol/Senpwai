@@ -21,7 +21,7 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from senpwai.common.classes import SETTINGS, Anime, AnimeDetails
 from senpwai.common.errors import (
@@ -217,6 +217,7 @@ async def get_settings() -> dict:
         "quality": SETTINGS.quality,
         "sub_or_dub": SETTINGS.sub_or_dub,
         "max_simultaneous_downloads": SETTINGS.max_simultaneous_downloads,
+        "download_batch_size": SETTINGS.download_batch_size,
         "gogo_mode": SETTINGS.gogo_mode,
         "tracking_site": SETTINGS.tracking_site,
         "tracking_interval_hrs": SETTINGS.tracking_interval_hrs,
@@ -229,6 +230,7 @@ class SettingsPatch(BaseModel):
     quality: str | None = None
     sub_or_dub: str | None = None
     max_simultaneous_downloads: int | None = None
+    download_batch_size: int | None = Field(None, ge=1, le=1000)
     gogo_mode: str | None = None
     tracking_interval_hrs: int | None = None
 
@@ -241,6 +243,8 @@ async def patch_settings(body: SettingsPatch) -> dict:
         SETTINGS.update_sub_or_dub(body.sub_or_dub)
     if body.max_simultaneous_downloads is not None:
         SETTINGS.update_max_simultaneous_downloads(body.max_simultaneous_downloads)
+    if body.download_batch_size is not None:
+        SETTINGS.update_download_batch_size(body.download_batch_size)
     if body.gogo_mode is not None:
         SETTINGS.update_gogo_mode(body.gogo_mode)
     if body.tracking_interval_hrs is not None:
@@ -465,6 +469,11 @@ async def retry_queue_item(job_id: str) -> dict:
     if not QUEUE_MANAGER.retry(job_id):
         raise HTTPException(status_code=400, detail="Job not found or not in failed state")
     return {"ok": True}
+
+
+@app.post("/api/queue/clear-done")
+async def clear_done_queue_items() -> dict:
+    return {"removed": QUEUE_MANAGER.clear_done()}
 
 
 @app.delete("/api/queue/{job_id}")

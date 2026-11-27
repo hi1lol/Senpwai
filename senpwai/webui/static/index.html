@@ -148,6 +148,8 @@
 
     .ep-list { display: flex; flex-direction: column; gap: 6px; }
     .ep-row { font-size: 12px; }
+    .batch-note { font-size: 12px; color: var(--muted); }
+    .ep-list:not(:first-child) { margin-top: 10px; }
     .ep-summary {
       margin-top: 8px; font-size: 12px; color: var(--warn);
     }
@@ -304,7 +306,11 @@
   <div id="queue-section">
     <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:12px">
       <h2 style="margin:0">Downloads</h2>
-      <button class="btn-primary btn-sm" onclick="startAll()">▶ Start All</button>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end">
+        <button class="btn-sm" id="clear-done-btn" onclick="clearDone()" disabled
+                title="Remove all finished downloads from the list">✓ Clear done</button>
+        <button class="btn-primary btn-sm" onclick="startAll()">▶ Start All</button>
+      </div>
     </div>
     <div id="queue-empty" class="visible">No downloads yet.</div>
     <div id="queue-list"></div>
@@ -351,6 +357,10 @@
         <div class="settings-field">
           <label>Max simultaneous downloads</label>
           <input type="number" id="s-maxdl" min="1" max="10" style="width:80px">
+        </div>
+        <div class="settings-field">
+          <label title="Long ranges are resolved and downloaded this many episodes at a time, so links don't expire before their download starts">Episodes per batch</label>
+          <input type="number" id="s-batchsize" min="1" max="1000" style="width:80px">
         </div>
         <div class="settings-field">
           <label>Tracking check interval (hours)</label>
@@ -906,12 +916,27 @@ async function removeJob(job_id) {
     // should still go away. Anything else is worth knowing about.
     if (!(e instanceof ApiError && e.status === 404)) fail(e);
   }
+  dropJobCard(job_id);
+}
+
+function dropJobCard(job_id) {
   delete state.jobs[job_id];
   if (state.sources[job_id]) { state.sources[job_id].close(); delete state.sources[job_id]; }
   const el = document.getElementById('job-' + job_id);
   if (el) el.remove();
   document.getElementById('queue-empty').classList.toggle('visible', Object.keys(state.jobs).length === 0);
   updateActiveBadge();
+}
+
+async function clearDone() {
+  try {
+    const { removed } = await api('/api/queue/clear-done', { method: 'POST' });
+    removed.forEach(dropJobCard);
+    // Also drop done cards the server had already forgotten (e.g. after a restart).
+    Object.values(state.jobs).filter(j => j.status === 'done').forEach(j => dropJobCard(j.job_id));
+  } catch (e) {
+    fail(e);
+  }
 }
 
 // --- SSE ---
@@ -948,6 +973,10 @@ function updateActiveBadge() {
   const badge = document.getElementById('active-badge');
   badge.textContent = active + ' active';
   badge.classList.toggle('visible', active > 0);
+  const nDone = Object.values(state.jobs).filter(j => j.status === 'done').length;
+  const clearBtn = document.getElementById('clear-done-btn');
+  clearBtn.disabled = nDone === 0;
+  clearBtn.textContent = nDone ? `✓ Clear done (${nDone})` : '✓ Clear done';
 }
 
 function renderQueue() {
@@ -986,6 +1015,12 @@ function renderJobCard(job_id) {
   const isQueued = j.status === 'queued';
 
   let bodyHtml = '';
+  // Long jobs run as resolve+download batches; earlier batches' rows stay visible
+  // while the next one resolves.
+  const batchNote = (j.batch_total > 1 && !isTerminal)
+    ? `<div class="batch-note">Batch ${j.batch_current}/${j.batch_total}</div>` : '';
+  const showEps = j.episodes.length > 0 &&
+    (j.status === 'downloading' || j.status === 'resolving' || isTerminal);
 
   if (j.status === 'resolving' && j.resolve_total > 0) {
     const p = pct(j.resolve_current, j.resolve_total);
@@ -999,7 +1034,11 @@ function renderJobCard(job_id) {
       </div>`;
   } else if (j.status === 'resolving') {
     bodyHtml = `<div style="color:var(--muted);font-size:12px"><span class="spinner"></span>${escHtml(j.resolve_step) || 'Preparing...'}</div>`;
-  } else if ((j.status === 'downloading' || isTerminal) && j.episodes.length > 0) {
+  } else if (j.status === 'downloading') {
+    bodyHtml = batchNote;
+  }
+
+  if (showEps) {
     const epRows = j.episodes.map(ep => {
       const done = ep.status === 'done';
       // An episode that never resolved has no link and so no progress bar to show —
@@ -1023,7 +1062,7 @@ function renderJobCard(job_id) {
         <progress class="ep-bar ${cls}" value="${ep.downloaded_bytes}" max="${ep.total_bytes || 1}"></progress>
       </div>`;
     }).join('');
-    bodyHtml = `<div class="ep-list">${epRows}</div>`;
+    bodyHtml += `<div class="ep-list">${epRows}</div>`;
     const nSkipped = j.episodes.filter(ep => ep.status === 'skipped').length;
     const nFailed = j.episodes.filter(ep => ep.status === 'failed').length;
     if (isTerminal && (nSkipped || nFailed)) {
@@ -1087,6 +1126,7 @@ async function loadSettings() {
     document.getElementById('s-quality').value = state.settings.quality || '720p';
     document.getElementById('s-subdub').value = state.settings.sub_or_dub || 'sub';
     document.getElementById('s-maxdl').value = state.settings.max_simultaneous_downloads || 2;
+    document.getElementById('s-batchsize').value = state.settings.download_batch_size || 30;
     document.getElementById('s-trackinterval').value = state.settings.tracking_interval_hrs || 24;
 
     if (state.settings.browser_only) {
@@ -1110,6 +1150,7 @@ async function saveSettings() {
     quality:                   document.getElementById('s-quality').value,
     sub_or_dub:                document.getElementById('s-subdub').value,
     max_simultaneous_downloads: parseInt(document.getElementById('s-maxdl').value),
+    download_batch_size:        parseInt(document.getElementById('s-batchsize').value),
     tracking_interval_hrs:      parseInt(document.getElementById('s-trackinterval').value),
   };
   try {
