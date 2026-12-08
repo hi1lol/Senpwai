@@ -295,6 +295,15 @@ async def check_tracking_now() -> dict:
     return {"ok": True, "events": events}
 
 
+@app.post("/api/tracking/events/clear")
+async def clear_tracking_events() -> dict:
+    # POST to a sub-path rather than DELETE /api/tracking/events, which would collide
+    # with DELETE /api/tracking/{title} for an anime titled "events".
+    with _tracking_events_lock:
+        _tracking_events.clear()
+    return {"ok": True}
+
+
 # --- Search ---
 
 def _do_search(q: str, site: str) -> list[dict]:

@@ -328,6 +328,7 @@
       <div id="tracking-list"></div>
       <div class="save-row">
         <button class="btn-ghost btn-sm" onclick="checkTrackingNow()" id="check-tracking-btn">Check now</button>
+        <button class="btn-ghost btn-sm" onclick="clearTrackingEvents()" id="clear-tracking-events-btn" hidden>Clear log</button>
       </div>
       <div id="tracking-events" style="margin-top:10px"></div>
     </div>
@@ -1197,6 +1198,7 @@ function renderTracking() {
   }
 
   const events = document.getElementById('tracking-events');
+  document.getElementById('clear-tracking-events-btn').hidden = !(t.events && t.events.length);
   events.innerHTML = t.events && t.events.length
     ? t.events.slice().reverse().map(e => e.kind === 'error' ? `
         <div style="font-size:11px;color:var(--muted);margin-top:6px">${new Date(e.time * 1000).toLocaleString()}</div>
@@ -1247,6 +1249,19 @@ async function checkTrackingNow() {
   } finally {
     btn.disabled = false;
     btn.textContent = original;
+  }
+}
+
+async function clearTrackingEvents() {
+  const btn = document.getElementById('clear-tracking-events-btn');
+  btn.disabled = true;
+  try {
+    await api('/api/tracking/events/clear', { method: 'POST' });
+    await loadTracking();
+  } catch(e) {
+    fail(e);
+  } finally {
+    btn.disabled = false;
   }
 }
 
